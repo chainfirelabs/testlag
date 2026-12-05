@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-APP = str(Path(__file__).resolve().parents[1] / 'testlag')
+APP = os.environ.get('TESTLAG_BIN') or str(Path(__file__).resolve().parents[1] / 'testlag')
 
 
 def run(*args, ok=True):

@@ -10,6 +10,8 @@
  *   start N|all   apply rule(s) via tc
  *   stop  N|all   remove rule(s) from tc
  *   status        show live tc state for the profile's interfaces
+ *   run           apply one rule in the foreground; no profile
+ *   reset         remove leftover TestLag shaping from an interface; no profile
  *   help          show command help
  *
  * Semantics mirror the GUI handlers in ui.c: starting/stopping a rule
@@ -21,6 +23,7 @@
 #include "profile.h"
 #include "tc.h"
 
+#include <net/if.h>
 #include <signal.h>
 #include <time.h>
 #include <stdio.h>
@@ -37,6 +40,8 @@ static void cli_usage(FILE *out) {
         "  list                            List rules in the profile\n"
         "  ifaces                          List available network interfaces\n"
         "  run --iface IFACE [rule opts]   Run until Ctrl+C; never save a profile\n"
+        "  reset --iface IFACE             Remove TestLag shaping left on IFACE\n"
+        "                                  (e.g. after kill -9); never uses a profile\n"
         "  add --iface IFACE [rule opts]   Add a rule (saved to the profile)\n"
         "  edit N [rule opts]              Update rule N (unspecified fields unchanged)\n"
         "  del N                           Delete rule N (stops it first if active)\n"
@@ -73,7 +78,7 @@ static void cli_usage(FILE *out) {
 }
 
 gboolean cli_is_command(const char *s) {
-    static const char *cmds[] = { "list", "run", "add", "edit", "del", "delete",
+    static const char *cmds[] = { "list", "run", "reset", "add", "edit", "del", "delete",
                                   "start", "stop", "status", "ifaces",
                                   "help", NULL };
     for (int i = 0; cmds[i]; i++)
@@ -335,6 +340,10 @@ static int cmd_add(LagProfile *p, const char *path, char **argv) {
     return 0;
 }
 
+gboolean cli_is_profileless(const char *s) {
+    return g_strcmp0(s, "run") == 0 || g_strcmp0(s, "reset") == 0;
+}
+
 /* The handler only sets a flag; tc cleanup runs in normal process context. */
 static volatile sig_atomic_t run_signal;
 static void run_stop(int signo) { run_signal = signo; }
@@ -392,6 +401,31 @@ static int cmd_run(char **argv) {
     }
     for (int i = 0; i < 3; i++) sigaction(signals[i], &old[i], NULL);
     return rc ? rc : run_signal ? 128 + run_signal : 0;
+}
+
+/* Remove TestLag's root htb tree and its owned ingress/IFB setup from one
+ * interface, whatever left it there: a standalone run killed with SIGKILL, a
+ * crashed GUI, or a profile that no longer lists the interface. Safe to run
+ * on an interface that is not shaped. */
+static int cmd_reset(char **argv) {
+    const char *iface = NULL;
+    if (argv[0] && g_strcmp0(argv[0], "--iface") == 0 && argv[1] && !argv[2])
+        iface = argv[1];
+    if (!iface) {
+        fprintf(stderr, "error: reset requires exactly --iface IFACE\n");
+        return 1;
+    }
+    if (!tc_valid_iface(iface) || !if_nametoindex(iface)) {
+        fprintf(stderr, "error: Interface %s does not exist\n", iface);
+        return 1;
+    }
+    char err[2048];
+    if (tc_clear_interface(iface, err, sizeof err) != 0) {
+        fprintf(stderr, "error: reset failed: %s\n", err);
+        return 1;
+    }
+    printf("Removed TestLag shaping from %s.\n", iface);
+    return 0;
 }
 
 static int cmd_edit(LagProfile *p, const char *path, int idx, char **argv) {
@@ -642,6 +676,8 @@ int cli_main(char **argv, LagProfile *profile, const char *profile_path) {
 
     if (g_strcmp0(cmd, "run") == 0)
         return cmd_run(opts);
+    if (g_strcmp0(cmd, "reset") == 0)
+        return cmd_reset(opts);
     if (g_strcmp0(cmd, "list") == 0) {
         if (opts[0]) {
             fprintf(stderr, "error: list takes no arguments\n");

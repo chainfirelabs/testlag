@@ -8,7 +8,7 @@ import socket
 import subprocess
 import tempfile
 
-APP = str(Path(__file__).resolve().parents[1] / 'testlag')
+APP = os.environ.get('TESTLAG_BIN') or str(Path(__file__).resolve().parents[1] / 'testlag')
 
 
 def call(*args):
@@ -70,4 +70,41 @@ with tempfile.TemporaryDirectory() as tmp:
     assert call(*(base + ['stop', 'all'])).returncode == 0
     assert 'htb' not in state()
     assert '20' in call(*(base + ['list'])).stdout
+
+    # reset removes shaping orphaned by SIGKILL, in both directions, and is
+    # safe to repeat. It never reads or writes the profile.
+    profile.write_bytes(original)
+    p = subprocess.Popen(base + ['run', '--iface', 'lo', '--direction', 'both', '--latency', '5'],
+                         stdout=subprocess.PIPE, text=True)
+    assert 'Running standalone' in p.stdout.readline()
+    p.kill()
+    p.wait()
+    p.stdout.close()
+    assert 'htb' in state() and 'ingress' in state()
+    assert call(*(base + ['run', '--iface', 'lo', '--latency', '1'])).returncode == 1
+    for _ in range(2):
+        r = call(*(base + ['reset', '--iface', 'lo']))
+        assert r.returncode == 0, r.stderr
+        assert 'htb' not in state() and 'ingress' not in state(), state()
+        assert 'tlifb1' not in call('ip', '-o', 'link').stdout
+    assert profile.read_bytes() == original
+    for opts in ([], ['--iface'], ['--iface', 'missingiface'], ['lo'],
+                 ['--iface', 'lo', '--latency', '1']):
+        assert call(*(base + ['reset'] + opts)).returncode == 1, opts
+
+    # Multi-queue NICs (most cloud VMs and CI runners) carry a kernel-default
+    # `mq 0:` root; run must take it over and give it back on exit.
+    assert call('ip', 'link', 'add', 'mqtest', 'numtxqueues', '4', 'type', 'ifb').returncode == 0
+    assert call('ip', 'link', 'set', 'mqtest', 'up').returncode == 0
+    mq = lambda: call('tc', 'qdisc', 'show', 'dev', 'mqtest').stdout
+    assert 'qdisc mq 0: root' in mq(), mq()
+    p = subprocess.Popen(base + ['run', '--iface', 'mqtest', '--latency', '5'],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    line = p.stdout.readline()
+    assert 'Running standalone' in line, (line, p.stderr.read() if p.poll() is not None else '')
+    assert 'htb' in mq()
+    p.terminate()
+    p.communicate(timeout=15)
+    assert p.returncode == 128 + signal.SIGTERM
+    assert 'qdisc mq 0: root' in mq() and 'htb' not in mq(), mq()
 print('Standalone lifecycle and profile regression checks passed')

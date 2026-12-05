@@ -23,6 +23,7 @@ while SSH stays fast.
 - Match flows by direction, protocol, source/destination IP (or CIDR) and port
 - Any number of rules per interface, started and stopped independently
 - GTK3 GUI and a headless CLI over the same profile and the same `tc` state
+- A GTK-free `testlag-cli` build and a distroless Docker image for CI
 - Live view of the qdisc and filter tree
 - Rules persist as JSON in `~/.config/testlag/profile.json`
 
@@ -49,13 +50,21 @@ cd testlag
 make                # builds ./testlag
 ```
 
+For servers, containers and CI there is a headless build that needs only GLib
+(`libglib2.0-dev` / `glib2-devel`) and iproute2, without GTK:
+
+```sh
+make testlag-cli    # same CLI commands, no GUI
+```
+
 There is no install step. To put it on your `PATH`:
 
 ```sh
 sudo install -m 0755 testlag /usr/local/bin/testlag
 ```
 
-Other targets: `make test`, `make test-run`, `make clean`.
+Other targets: `make test`, `make test-run`, `make test-cli`, `make docker-test`,
+`make clean`.
 
 ## Quick start
 
@@ -83,6 +92,7 @@ CLI commands:
 
 ```sh
 testlag run --iface IFACE [rule opts] # foreground scenario; no profile
+testlag reset --iface IFACE  # remove leftover TestLag shaping; no profile
 testlag list                 # list rules (index, iface, match, effects, state)
 testlag ifaces               # list available network interfaces
 testlag add --iface IFACE [rule opts]
@@ -110,7 +120,14 @@ can continue running profile rules. Avoid changing rules on the standalone
 interface from another process while `run` is active.
 
 SIGKILL (`kill -9`), a crash, or power loss cannot trigger process cleanup.
-After SIGKILL or a crash, remove leftover shaping before reusing the interface.
+After SIGKILL or a crash, remove leftover shaping before reusing the interface:
+
+```sh
+sudo ./testlag reset --iface eth0
+```
+
+`reset` removes TestLag's root `htb` tree and its own ingress/IFB setup from
+the interface, and does nothing on an interface that is not shaped.
 
 Rule options for `add`/`edit`/`run`:
 
@@ -152,6 +169,66 @@ packet source/destination semantics.
 
 Closing the GUI stops every active rule before quitting; the rules stay in the
 profile and can be started again next launch.
+
+## Docker and CI
+
+The image contains only `testlag-cli`, `tc` and `ip`, on
+[distroless](https://github.com/GoogleContainerTools/distroless) `cc-debian13`.
+It has no shell, and it is about 13 MB compressed.
+
+```sh
+docker pull ghcr.io/chainfirelabs/testlag:latest   # published by GitHub Actions
+# or build it yourself:
+docker build -t testlag .
+make docker-test IMAGE=testlag   # end-to-end check: measures real RTTs
+```
+
+Images for amd64 and arm64 are published by `.github/workflows/docker.yml`:
+`:latest` and `:main` from the main branch, and `:1.2.3` and `:1.2` from a
+`1.2.3` tag. `.gitlab-ci.yml` publishes the same image to the GitLab registry.
+
+Shaping needs `--cap-add NET_ADMIN` (not `--privileged`), and it applies to
+whatever network namespace the container joins:
+
+| Run with | Shapes | After SIGKILL |
+|---|---|---|
+| `--network container:<name>` (sidecar) | that container's traffic only | gone with the target container |
+| `--network host` | the CI host's real interface | stays: run `reset` |
+| default bridge | only the testlag container itself | gone with it |
+
+The sidecar is the usual choice. Start it detached, wait for the readiness
+line, run your tests, and stop it. `docker stop` sends SIGTERM, which removes
+the shaping (exit code 143):
+
+```sh
+docker run -d --name lag --cap-add NET_ADMIN --network container:app \
+    testlag run --iface eth0 --direction both --dst-ip 10.0.0.5 --latency 100
+
+until docker logs lag 2>&1 | grep -q '^Running standalone'; do
+    docker inspect -f '{{.State.Running}}' lag | grep -q true || { docker logs lag; exit 1; }
+    sleep 0.2
+done
+
+./run-my-tests.sh
+docker stop lag
+```
+
+In GitHub Actions, a `services:` container can be shaped in the same way with
+`--network container:${{ job.services.<name>.id }}`. In GitLab CI, use
+Docker-in-Docker; see `.gitlab-ci.yml`.
+
+Requirements and limits:
+
+- The host kernel must provide `sch_htb`, `sch_netem`, `cls_flower`,
+  `sch_ingress`, `act_mirred` and `ifb`. A container cannot load modules
+  itself, but the kernel normally loads them on demand.
+- Kubernetes-based runners usually need `NET_ADMIN` added to the pod's
+  `securityContext`. Sandboxed runtimes such as gVisor may not support netem.
+- Interfaces with a kernel-default root qdisc (`noqueue`, `fq_codel`, `mq`,
+  `pfifo_fast`, `fq`) are taken over and restored on stop. TestLag refuses any
+  other root qdisc.
+- Use `--network host` only if your runner allows it. Use `reset` when a job
+  is cancelled with SIGKILL.
 
 ## License
 

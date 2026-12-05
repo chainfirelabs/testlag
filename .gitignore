@@ -3,6 +3,7 @@
 # the history (every rebuild would otherwise show up as binary churn).
 dist/
 /testlag
+/testlag-cli
 src/*.o
 /test/test_tc
 /test/test_sudo

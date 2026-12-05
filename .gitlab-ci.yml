@@ -1,0 +1,36 @@
+# Builds the distroless testlag image, runs its end-to-end check under
+# Docker-in-Docker, and pushes it to this project's container registry:
+#   main  -> $CI_REGISTRY_IMAGE:main  and :latest
+#   tags  -> $CI_REGISTRY_IMAGE:<tag>
+# Needs a runner whose Docker executor allows privileged mode (for dind).
+
+stages: [image]
+
+image:
+  stage: image
+  image: docker:cli
+  services:
+    - docker:dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+    IMAGE: $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_SLUG
+  rules:
+    - if: $CI_COMMIT_TAG
+      variables:
+        IMAGE: $CI_REGISTRY_IMAGE:$CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  before_script:
+    - apk add --no-cache bash
+  script:
+    - docker build --pull -t "$IMAGE" .
+    - IMAGE="$IMAGE" ./test/test_docker.sh
+    - |
+      if [ "$CI_PIPELINE_SOURCE" != "merge_request_event" ]; then
+        echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+        docker push "$IMAGE"
+        if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+          docker tag "$IMAGE" "$CI_REGISTRY_IMAGE:latest"
+          docker push "$CI_REGISTRY_IMAGE:latest"
+        fi
+      fi

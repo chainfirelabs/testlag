@@ -34,6 +34,21 @@ int main(void) {
     CHECK(ifs->len > 0, "found at least one interface");
     g_ptr_array_free(ifs, TRUE);
 
+    /* veth/VLAN links are listed as "name@peer": report the bare name. */
+    if (system("ip link add tlveth0 type veth peer name tlveth1 2>/dev/null") == 0) {
+        ifs = tc_list_interfaces();
+        gboolean found = FALSE, suffixed = FALSE;
+        for (guint i = 0; i < ifs->len; i++) {
+            const char *n = g_ptr_array_index(ifs, i);
+            found |= strcmp(n, "tlveth0") == 0;
+            suffixed |= strchr(n, '@') != NULL;
+        }
+        CHECK(found && !suffixed, "veth listed by bare name, without @peer");
+        g_ptr_array_free(ifs, TRUE);
+        if (system("ip link del tlveth0") != 0)
+            printf("  note - could not delete tlveth0\n");
+    }
+
     /* ---- validators (also the shell-injection guard) ---- */
     CHECK(tc_valid_iface("eth0"), "valid iface eth0");
     CHECK(!tc_valid_iface("eth0; rm -rf /"), "rejects iface injection");

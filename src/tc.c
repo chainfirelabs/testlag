@@ -468,10 +468,15 @@ gboolean tc_valid_rule(const LagRule *r, char *err, size_t errlen) {
 
 GPtrArray *tc_list_interfaces(void) {
     GPtrArray *arr = g_ptr_array_new_with_free_func(g_free);
-    char out[8192];
-    if (tc_run("ip -o link show", FALSE, out, sizeof out) != 0)
+    /* ~200 bytes a line: room for the hundreds of veths of a container host. */
+    const size_t outlen = 131072;
+    char *out = g_malloc(outlen);
+    if (tc_run("ip -o link show", FALSE, out, outlen) != 0) {
+        g_free(out);
         return arr;
-    /* lines look like: "2: eth0: <BROADCAST,...> mtu 1500 ..." */
+    }
+    /* lines look like: "2: eth0: <BROADCAST,...> mtu 1500 ..."; veth and
+     * VLAN links carry their peer: "2: eth0@if17: ...", "3: eth0.10@eth0: ...". */
     char **lines = g_strsplit(out, "\n", -1);
     for (int i = 0; lines[i]; i++) {
         char *line = lines[i];
@@ -482,11 +487,14 @@ GPtrArray *tc_list_interfaces(void) {
         char *name = c1 + 1;
         char *c2 = strchr(name, ':');
         if (c2) *c2 = '\0';
+        char *peer = strchr(name, '@');
+        if (peer) *peer = '\0';
         name = g_strstrip(name);
         if (name[0] && tc_valid_iface(name))
             g_ptr_array_add(arr, g_strdup(name));
     }
     g_strfreev(lines);
+    g_free(out);
     return arr;
 }
 
@@ -496,8 +504,12 @@ GPtrArray *tc_list_interfaces(void) {
  * Returns 0 if TestLag may manage the interface, with *needs_teardown set when
  * a real root qdisc is in place and has to be deleted before ours can be
  * added; -1 with err filled if a foreign root qdisc is in the way.
- * `noqueue` and the default `fq_codel 0:` can be replaced directly. The
- * kernel refuses deletion of a qdisc with a zero handle. */
+ * `noqueue` and the kernel-attached defaults -- `fq_codel 0:`, `mq 0:` on
+ * multi-queue NICs (most cloud VMs and CI runners), and the other common
+ * net.core.default_qdisc choices `pfifo_fast 0:` and `fq 0:` -- can be
+ * replaced directly; the kernel restores them when our root is deleted.
+ * A zero handle alone is not enough: other types are refused.
+ * The kernel refuses deletion of a qdisc with a zero handle. */
 static int check_interface_state(const char *iface, gboolean *needs_teardown,
                                  char *err, size_t errlen) {
     if (needs_teardown) *needs_teardown = FALSE;
@@ -522,6 +534,10 @@ static int check_interface_state(const char *iface, gboolean *needs_teardown,
             continue;
         if (strcmp(kind, "noqueue") == 0)
             break;              /* kernel placeholder: add straight over it */
+        gboolean zero = strcmp(handle, "0:") == 0 || strcmp(handle, "0:0") == 0;
+        if (zero && (strcmp(kind, "mq") == 0 || strcmp(kind, "pfifo_fast") == 0 ||
+                     strcmp(kind, "fq") == 0))
+            break;              /* kernel default: add straight over it */
         if (strcmp(kind, "fq_codel") == 0 || strcmp(kind, "htb") == 0) {
             /* kernel default, or our own root from a previous run: ours to
                replace. An automatically attached zero-handle default does

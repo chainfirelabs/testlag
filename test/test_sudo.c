@@ -91,6 +91,9 @@ int main(void) {
         "qdisc fq_codel 0: root refcnt 2 limit 10240p flows 1024\n",
         "qdisc fq_codel 0:0 root refcnt 2\n",
         "qdisc noqueue 0: root refcnt 2\n",
+        "qdisc mq 0: root\nqdisc fq_codel 0: parent :1 limit 10240p\n",
+        "qdisc pfifo_fast 0: root refcnt 2 bands 3\n",
+        "qdisc fq 0: root refcnt 2 limit 10000p\n",
     };
     for (guint i = 0; i < G_N_ELEMENTS(defaults); i++) {
         qdisc_state = defaults[i];
@@ -117,6 +120,12 @@ int main(void) {
     /* A zero handle alone does not give permission to replace foreign types. */
     qdisc_state = "qdisc cake 0: root refcnt 2\n";
     int deletes_before = delete_calls;
+    g_assert_cmpint(tc_apply_interface(&profile, "lo", out, sizeof out), ==, -1);
+    g_assert_nonnull(strstr(out, "already has a root qdisc"));
+    g_assert_cmpint(delete_calls, ==, deletes_before);
+    g_assert_cmpint(batch_calls, ==, before);
+    /* An administrator-built mq (non-zero handle) is foreign too. */
+    qdisc_state = "qdisc mq 1: root\n";
     g_assert_cmpint(tc_apply_interface(&profile, "lo", out, sizeof out), ==, -1);
     g_assert_nonnull(strstr(out, "already has a root qdisc"));
     g_assert_cmpint(delete_calls, ==, deletes_before);

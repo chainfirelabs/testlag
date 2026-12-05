@@ -1,0 +1,6 @@
+# Only the Makefile and src/ are needed to build the image.
+*
+!Makefile
+!src/*.c
+!src/*.h
+src/resources.c
